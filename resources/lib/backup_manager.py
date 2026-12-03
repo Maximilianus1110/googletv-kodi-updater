@@ -7,7 +7,16 @@ import os
 import re
 import zipfile
 
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as xml_escape
+
 MANIFEST_NAME = "_backup_manifest.json"
+TRAKT_SYNC_PROVIDER_IDS = (
+    "sync_provider_watched",
+    "sync_provider_watchlist",
+    "sync_provider_collection",
+    "sync_provider_scrobbling",
+)
 EXCLUDED_ADDON_DATA_DIRS = {
     "crop",
     "blur",
@@ -34,6 +43,56 @@ def _write_file_text(path, content):
         f.write(content)
 
 
+def is_valid_trakt_token_json(token_str):
+    """Return True if token_str is a valid Trakt OAuth JSON payload with access or refresh token."""
+    if not token_str or not isinstance(token_str, str):
+        return False
+    raw = token_str.strip()
+    if not raw.startswith("{"):
+        return False
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    return bool(data.get("access_token") or data.get("refresh_token"))
+
+
+def _trakt_token_timestamp(token_str):
+    """Return created_at timestamp from a valid Trakt OAuth JSON token, or 0."""
+    if not is_valid_trakt_token_json(token_str):
+        return 0
+    try:
+        data = json.loads(token_str)
+        return float(data.get("created_at") or 0)
+    except (ValueError, TypeError):
+        return 0
+
+
+def pick_best_trakt_token(*candidates):
+    """Pick the freshest valid Trakt OAuth JSON string among candidates (or empty string)."""
+    valid = []
+    for idx, cand in enumerate(candidates):
+        if is_valid_trakt_token_json(cand):
+            cleaned = cand.strip()
+            valid.append((_trakt_token_timestamp(cleaned), -idx, cleaned))
+    if not valid:
+        return ""
+    valid.sort(reverse=True)
+    return valid[0][2]
+
+
+def _is_well_formed_xml(xml_text):
+    if not xml_text or not isinstance(xml_text, str):
+        return False
+    try:
+        ET.fromstring(xml_text)
+        return True
+    except ET.ParseError:
+        return False
+
+
 def extract_trakt_token_from_xml(xml_text):
     """Extract the value inside <setting id="trakt_token">...</setting> (ignoring self-closing tags)."""
     if not xml_text:
@@ -45,6 +104,76 @@ def extract_trakt_token_from_xml(xml_text):
     if not val or "<" in val or ">" in val:
         return ""
     return val
+
+
+def extract_trakt_sync_token_from_xml(xml_text):
+    """Extract the OAuth JSON token from script.module.tmdbhelper.sync.trakt/settings.xml."""
+    if not xml_text:
+        return ""
+    try:
+        root = ET.fromstring(xml_text)
+        for setting in root.iter("setting"):
+            if setting.get("id") == "token":
+                val = (setting.text or "").strip()
+                if val:
+                    return val
+    except ET.ParseError:
+        match = re.search(r'<setting\s+id="token"[^/>]*>([^<]+)</setting>', xml_text, flags=re.DOTALL)
+        if match:
+            val = match.group(1).strip()
+            if val:
+                return val
+    return ""
+
+
+def build_trakt_sync_settings_xml(token_str, existing_xml=None):
+    """Build a clean, valid Kodi v2 settings.xml for script.module.tmdbhelper.sync.trakt."""
+    token_str = (token_str or "").strip()
+    if not token_str:
+        return existing_xml or ""
+
+    preserved_lines = []
+    if existing_xml and _is_well_formed_xml(existing_xml):
+        try:
+            root = ET.fromstring(existing_xml)
+            for setting in root.findall("setting"):
+                sid = setting.get("id")
+                if not sid or sid in ("token", "credentials_migrated"):
+                    continue
+                val = setting.text or ""
+                is_default = setting.get("default") == "true"
+                if val:
+                    default_attr = ' default="true"' if is_default else ""
+                    preserved_lines.append(f'    <setting id="{xml_escape(sid)}"{default_attr}>{xml_escape(val)}</setting>')
+                else:
+                    default_attr = ' default="true"' if is_default else ""
+                    preserved_lines.append(f'    <setting id="{xml_escape(sid)}"{default_attr} />')
+        except ET.ParseError:
+            preserved_lines = []
+
+    lines = [
+        '<settings version="2">',
+        f'    <setting id="token">{xml_escape(token_str)}</setting>',
+        '    <setting id="credentials_migrated">true</setting>',
+    ]
+    lines.extend(preserved_lines)
+    lines.append("</settings>\n")
+    return "\n".join(lines)
+
+
+def ensure_tmdb_trakt_sync_providers(xml_text):
+    """Ensure sync_provider_* settings point to 'trakt' in plugin.video.themoviedb.helper/settings.xml."""
+    if not xml_text or not _is_well_formed_xml(xml_text):
+        return xml_text
+    updated = xml_text
+    for key in TRAKT_SYNC_PROVIDER_IDS:
+        pat = rf'<setting\s+id="{re.escape(key)}"(?:[^>]*/\s*>|[^>]*>[^<]*</setting>)'
+        repl = f'<setting id="{key}">trakt</setting>'
+        if re.search(pat, updated, flags=re.DOTALL):
+            updated = re.sub(pat, lambda _: repl, updated, count=1, flags=re.DOTALL)
+        elif "</settings>" in updated:
+            updated = updated.replace("</settings>", f"    {repl}\n</settings>")
+    return updated if _is_well_formed_xml(updated) else xml_text
 
 
 def inject_trakt_token_into_xml(xml_text, token):
@@ -63,7 +192,7 @@ def inject_trakt_token_into_xml(xml_text, token):
     return xml_text
 
 
-def extract_credentials(kodi_home):
+def extract_credentials(kodi_home, runtime_trakt_token=None):
     """Read existing OAuth tokens, logins, stream history, and updater settings from kodi_home."""
     addon_data = os.path.join(kodi_home, "userdata", "addon_data")
     tmdb_settings_path = os.path.join(addon_data, "plugin.video.themoviedb.helper", "settings.xml")
@@ -74,10 +203,25 @@ def extract_credentials(kodi_home):
 
     tmdb_xml = _read_file_text(tmdb_settings_path)
     trakt_token = extract_trakt_token_from_xml(tmdb_xml)
+    trakt_sync_xml = _read_file_text(trakt_sync_path)
+
+    disk_sync_token = extract_trakt_sync_token_from_xml(trakt_sync_xml)
+    best_sync_token = pick_best_trakt_token(disk_sync_token, runtime_trakt_token, trakt_token)
+    trakt_sync_token_valid = bool(best_sync_token)
+
+    if best_sync_token:
+        # Rebuild clean settings.xml whenever disk XML was missing, corrupted, or held an older token
+        if (not _is_well_formed_xml(trakt_sync_xml)) or (disk_sync_token != best_sync_token):
+            trakt_sync_xml = build_trakt_sync_settings_xml(best_sync_token, existing_xml=trakt_sync_xml)
+    elif trakt_sync_xml and not _is_well_formed_xml(trakt_sync_xml):
+        # Never carry over malformed XML from a corrupted previous state
+        trakt_sync_xml = None
 
     creds = {
         "trakt_token": trakt_token,
-        "trakt_sync_settings": _read_file_text(trakt_sync_path),
+        "trakt_sync_settings": trakt_sync_xml,
+        "trakt_sync_token": best_sync_token,
+        "trakt_sync_token_valid": trakt_sync_token_valid,
         "youtube_access_manager": _read_file_text(os.path.join(yt_dir, "access_manager.json")),
         "youtube_api_keys": _read_file_text(os.path.join(yt_dir, "api_keys.json")),
         "youtube_settings": _read_file_text(os.path.join(yt_dir, "settings.xml")),
@@ -105,15 +249,20 @@ def restore_credentials(
     if preserve_trakt:
         token = creds.get("trakt_token")
         tmdb_settings_path = os.path.join(addon_data, "plugin.video.themoviedb.helper", "settings.xml")
-        if token and os.path.isfile(tmdb_settings_path):
+        if os.path.isfile(tmdb_settings_path):
             current_xml = _read_file_text(tmdb_settings_path)
             if current_xml:
-                updated_xml = inject_trakt_token_into_xml(current_xml, token)
-                _write_file_text(tmdb_settings_path, updated_xml)
-                restored.append("Trakt-Token (TMDb Helper)")
+                updated_xml = current_xml
+                if token:
+                    updated_xml = inject_trakt_token_into_xml(updated_xml, token)
+                    restored.append("Trakt-Token (TMDb Helper)")
+                if creds.get("trakt_sync_token_valid") or token:
+                    updated_xml = ensure_tmdb_trakt_sync_providers(updated_xml)
+                if updated_xml != current_xml:
+                    _write_file_text(tmdb_settings_path, updated_xml)
 
         trakt_sync_xml = creds.get("trakt_sync_settings")
-        if trakt_sync_xml:
+        if trakt_sync_xml and _is_well_formed_xml(trakt_sync_xml):
             trakt_sync_path = os.path.join(addon_data, "script.module.tmdbhelper.sync.trakt", "settings.xml")
             _write_file_text(trakt_sync_path, trakt_sync_xml)
             restored.append("Trakt-Sync OAuth")

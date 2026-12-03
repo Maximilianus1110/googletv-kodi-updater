@@ -593,5 +593,133 @@ class TestTraktTokenSelfClosingRegression(unittest.TestCase):
             self.assertEqual(ids["sync_provider_watched"], "trakt")
 
 
+class TestTraktSyncPreservationAndRuntimeRecovery(unittest.TestCase):
+    """Verify Trakt OAuth JSON validation, runtime token fallback, and post-install Kodi sync."""
+
+    OLD_TOKEN = json.dumps({
+        "access_token": "old_access_111",
+        "refresh_token": "old_refresh_111",
+        "created_at": 1700000000,
+        "expires_in": 7776000,
+    })
+    NEW_TOKEN = json.dumps({
+        "access_token": "new_access_222",
+        "refresh_token": "new_refresh_222",
+        "created_at": 1700100000,
+        "expires_in": 7776000,
+    })
+
+    def test_runtime_token_recovers_missing_or_corrupted_disk_xml(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            zip_path = os.path.join(tmpdir, "branch.zip")
+            prefix = "googletv-kodi-setup-dev/kodi/"
+            tmdb_settings = (
+                '<settings version="2">\n'
+                '    <setting id="trakt_token" default="true" />\n'
+                '    <setting id="sync_provider_watched" default="true" />\n'
+                '    <setting id="sync_provider_scrobbling" default="true" />\n'
+                '</settings>'
+            )
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr(prefix + "userdata/addon_data/plugin.video.themoviedb.helper/settings.xml", tmdb_settings)
+                zf.writestr(prefix + "userdata/keymaps/player_controls.xml", "<keymap/>")
+
+            kodi_home = os.path.join(tmpdir, "kodi_home")
+            trakt_dir = os.path.join(kodi_home, "userdata", "addon_data", "script.module.tmdbhelper.sync.trakt")
+            os.makedirs(trakt_dir, exist_ok=True)
+            # Simulate a corrupted XML file on disk from an older broken update
+            with open(os.path.join(trakt_dir, "settings.xml"), "w", encoding="utf-8") as f:
+                f.write('<settings><setting id="token"><broken>')
+
+            res = installer.install_from_zip(
+                zip_path,
+                kodi_home,
+                mode="full",
+                do_backup=False,
+                runtime_trakt_token=self.NEW_TOKEN,
+            )
+
+            self.assertTrue(res["trakt_sync_valid"])
+            self.assertEqual(res["trakt_sync_token"], self.NEW_TOKEN)
+            self.assertIn("Trakt-Sync OAuth", res["restored_credentials"])
+
+            # Rebuilt Trakt sync settings.xml must be well-formed XML with the live token
+            with open(os.path.join(trakt_dir, "settings.xml"), "r", encoding="utf-8") as f:
+                rebuilt = f.read()
+            root = ET.fromstring(rebuilt)
+            settings_map = {s.get("id"): (s.text or "") for s in root.findall("setting")}
+            self.assertEqual(settings_map["token"], self.NEW_TOKEN)
+            self.assertEqual(settings_map["credentials_migrated"], "true")
+
+            # TMDb Helper settings.xml must enforce sync_provider_* = trakt
+            tmdb_path = os.path.join(kodi_home, "userdata", "addon_data", "plugin.video.themoviedb.helper", "settings.xml")
+            with open(tmdb_path, "r", encoding="utf-8") as f:
+                tmdb_root = ET.fromstring(f.read())
+            tmdb_map = {s.get("id"): (s.text or "") for s in tmdb_root.findall("setting")}
+            self.assertEqual(tmdb_map["sync_provider_scrobbling"], "trakt")
+            self.assertEqual(tmdb_map["sync_provider_watched"], "trakt")
+            self.assertEqual(tmdb_map["sync_provider_watchlist"], "trakt")
+            self.assertEqual(tmdb_map["sync_provider_collection"], "trakt")
+
+    def test_prefers_newer_runtime_token_over_older_disk_token(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            trakt_dir = os.path.join(tmpdir, "userdata", "addon_data", "script.module.tmdbhelper.sync.trakt")
+            os.makedirs(trakt_dir, exist_ok=True)
+            disk_xml = backup_manager.build_trakt_sync_settings_xml(self.OLD_TOKEN)
+            with open(os.path.join(trakt_dir, "settings.xml"), "w", encoding="utf-8") as f:
+                f.write(disk_xml)
+
+            creds = backup_manager.extract_credentials(tmpdir, runtime_trakt_token=self.NEW_TOKEN)
+            self.assertTrue(creds["trakt_sync_token_valid"])
+            self.assertEqual(creds["trakt_sync_token"], self.NEW_TOKEN)
+            self.assertEqual(
+                backup_manager.extract_trakt_sync_token_from_xml(creds["trakt_sync_settings"]),
+                self.NEW_TOKEN,
+            )
+
+    def test_post_install_enables_trakt_sync_and_syncs_runtime_session(self):
+        fake_xbmc = mock.MagicMock()
+        fake_win = mock.MagicMock()
+        fake_xbmcgui = mock.MagicMock()
+        fake_xbmcgui.Window.return_value = fake_win
+        fake_trakt_addon = mock.MagicMock()
+        fake_xbmcaddon = mock.MagicMock()
+        fake_xbmcaddon.Addon.return_value = fake_trakt_addon
+
+        with mock.patch.multiple(
+            ui,
+            xbmc=fake_xbmc,
+            xbmcgui=fake_xbmcgui,
+            xbmcaddon=fake_xbmcaddon,
+        ):
+            ui.apply_kodi_runtime_post_install(
+                addons_updated=["plugin.video.themoviedb.helper"],
+                mode="full",
+                trakt_sync_token=self.NEW_TOKEN,
+            )
+
+        # Waited after UpdateLocalAddons before enabling addons
+        fake_xbmc.sleep.assert_called_once_with(1500)
+
+        # Enabled script.module.tmdbhelper.sync.trakt via JSON-RPC
+        rpc_calls = [json.loads(c.args[0]) for c in fake_xbmc.executeJSONRPC.call_args_list]
+        enabled_ids = [
+            call["params"]["addonid"]
+            for call in rpc_calls
+            if call.get("method") == "Addons.SetAddonEnabled"
+        ]
+        self.assertIn("script.module.tmdbhelper.sync.trakt", enabled_ids)
+        self.assertIn("script.module.tmdbhelper.sync.kodi", enabled_ids)
+        self.assertIn("service.upnext", enabled_ids)
+
+        # Cleared stale Trakt cooldowns and wrote live token back into Window(10000) & Addon settings
+        cleared_props = [c.args[0] for c in fake_win.clearProperty.call_args_list]
+        self.assertIn("TMDbHelper.TraktRefreshTimeStamp", cleared_props)
+        self.assertIn("TMDbHelper.TraktIsAuth", cleared_props)
+        fake_win.setProperty.assert_called_once_with("TMDbHelper.TraktUserToken", self.NEW_TOKEN)
+        fake_trakt_addon.setSetting.assert_any_call("token", self.NEW_TOKEN)
+        fake_trakt_addon.setSetting.assert_any_call("credentials_migrated", "true")
+
+
 if __name__ == "__main__":
     unittest.main()

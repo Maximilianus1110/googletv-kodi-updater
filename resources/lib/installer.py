@@ -156,6 +156,7 @@ def install_from_zip(
     preserve_youtube=True,
     preserve_history=True,
     progress_cb=None,
+    runtime_trakt_token=None,
 ):
     """Extract and apply a GitHub branch ZIP archive into kodi_home.
 
@@ -167,7 +168,7 @@ def install_from_zip(
     kodi_home_abs = os.path.abspath(kodi_home)
     os.makedirs(kodi_home_abs, exist_ok=True)
 
-    creds = backup_manager.extract_credentials(kodi_home_abs)
+    creds = backup_manager.extract_credentials(kodi_home_abs, runtime_trakt_token=runtime_trakt_token)
     backup_info = None
     if mode == "full" and do_backup and backup_root:
         backup_info = backup_manager.create_backup(
@@ -245,4 +246,6 @@ def install_from_zip(
         "restored_credentials": restored_creds,
         "removed_legacy": removed_legacy,
         "backup_info": backup_info,
+        "trakt_sync_token": creds.get("trakt_sync_token", ""),
+        "trakt_sync_valid": bool(creds.get("trakt_sync_token_valid")),
     }

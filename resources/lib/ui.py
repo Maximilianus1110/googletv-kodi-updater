@@ -88,8 +88,67 @@ def notify(message, heading=ADDON_TITLE, icon=None, time_ms=4500):
     dlg.notification(heading, message, icon, time_ms)
 
 
-def apply_kodi_runtime_post_install(addons_updated=None, mode="full"):
-    """Apply live Kodi JSON-RPC settings, enable addons, and reload keymaps/skin."""
+CRITICAL_SYNC_ADDONS = (
+    "script.module.tmdbhelper.sync.trakt",
+    "script.module.tmdbhelper.sync.kodi",
+    "plugin.video.themoviedb.helper",
+    "service.upnext",
+    "script.module.xstreamscraper",
+)
+
+TRAKT_SESSION_PROPERTIES = (
+    "TMDbHelper.TraktUserToken",
+    "TMDbHelper.TraktIsAuth",
+    "TMDbHelper.TraktRefreshAttempts",
+    "TMDbHelper.TraktRefreshTimeStamp",
+    "TMDbHelper.TraktAttemptedLogin",
+)
+
+
+def _read_runtime_trakt_token():
+    """Capture the freshest valid Trakt OAuth JSON token from Kodi runtime memory or addon settings."""
+    candidates = []
+    if xbmcgui is not None:
+        try:
+            win_tok = xbmcgui.Window(10000).getProperty("TMDbHelper.TraktUserToken")
+            if win_tok:
+                candidates.append(win_tok)
+        except Exception:
+            pass
+    if xbmcaddon is not None:
+        try:
+            sync_addon = xbmcaddon.Addon("script.module.tmdbhelper.sync.trakt")
+            addon_tok = sync_addon.getSetting("token")
+            if addon_tok:
+                candidates.append(addon_tok)
+        except Exception:
+            pass
+    return backup_manager.pick_best_trakt_token(*candidates)
+
+
+def _sync_runtime_trakt_session(trakt_sync_token=""):
+    """Clear stale Trakt auth cooldowns and sync the restored token into Kodi's live addon cache."""
+    if xbmcgui is not None:
+        try:
+            home_win = xbmcgui.Window(10000)
+            for prop in TRAKT_SESSION_PROPERTIES:
+                home_win.clearProperty(prop)
+            if trakt_sync_token and backup_manager.is_valid_trakt_token_json(trakt_sync_token):
+                home_win.setProperty("TMDbHelper.TraktUserToken", trakt_sync_token)
+        except Exception as exc:
+            log(f"Trakt Window-Cache Reset fehlgeschlagen: {exc}")
+
+    if trakt_sync_token and backup_manager.is_valid_trakt_token_json(trakt_sync_token) and xbmcaddon is not None:
+        try:
+            sync_addon = xbmcaddon.Addon("script.module.tmdbhelper.sync.trakt")
+            sync_addon.setSetting("token", trakt_sync_token)
+            sync_addon.setSetting("credentials_migrated", "true")
+        except Exception as exc:
+            log(f"Trakt Live-Addon-Sync fehlgeschlagen: {exc}")
+
+
+def apply_kodi_runtime_post_install(addons_updated=None, mode="full", trakt_sync_token=""):
+    """Apply live Kodi JSON-RPC settings, enable addons, sync Trakt session, and reload keymaps/skin."""
     if xbmc is None:
         return
 
@@ -107,8 +166,13 @@ def apply_kodi_runtime_post_install(addons_updated=None, mode="full"):
                 log(f"JSON-RPC Settings.SetSettingValue({setting_id}) fehlgeschlagen: {exc}")
 
         xbmc.executebuiltin("UpdateLocalAddons()")
+        try:
+            xbmc.sleep(1500)
+        except Exception:
+            pass
 
-        for addon_id in (addons_updated or []):
+        to_enable = list(dict.fromkeys(list(addons_updated or []) + list(CRITICAL_SYNC_ADDONS)))
+        for addon_id in to_enable:
             payload = {
                 "jsonrpc": "2.0",
                 "method": "Addons.SetAddonEnabled",
@@ -119,6 +183,8 @@ def apply_kodi_runtime_post_install(addons_updated=None, mode="full"):
                 xbmc.executeJSONRPC(json.dumps(payload))
             except Exception as exc:
                 log(f"JSON-RPC Addons.SetAddonEnabled({addon_id}) fehlgeschlagen: {exc}")
+
+        _sync_runtime_trakt_session(trakt_sync_token=trakt_sync_token)
 
     xbmc.executebuiltin("Action(reloadkeymaps)")
     xbmc.executebuiltin("Skin.Reset(script-skinvariables-generator-hash)")
@@ -205,6 +271,8 @@ def run_update(mode="full", interactive=True, branch_override=None):
                     f"Installiere Dateien ({idx}/{total_files})...\n{rel_path[:70]}",
                 )
 
+        runtime_trakt_token = _read_runtime_trakt_token() if cfg["preserve_trakt"] else ""
+
         result = installer.install_from_zip(
             tmp_zip,
             paths["kodi_home"],
@@ -218,6 +286,7 @@ def run_update(mode="full", interactive=True, branch_override=None):
             preserve_youtube=cfg["preserve_youtube"],
             preserve_history=cfg["preserve_history"],
             progress_cb=_extract_progress,
+            runtime_trakt_token=runtime_trakt_token,
         )
 
         state.record_installation(paths["profile_dir"], owner, repo, details, mode=mode)
@@ -225,7 +294,11 @@ def run_update(mode="full", interactive=True, branch_override=None):
         if progress is not None:
             progress.update(98, "Aktiviere Add-ons, lade Tastenbelegung & Skin neu...")
 
-        apply_kodi_runtime_post_install(result.get("addons_updated"), mode=mode)
+        apply_kodi_runtime_post_install(
+            result.get("addons_updated"),
+            mode=mode,
+            trakt_sync_token=result.get("trakt_sync_token", "") if cfg["preserve_trakt"] else "",
+        )
 
         if progress is not None:
             progress.update(100, "Update erfolgreich abgeschlossen!")
@@ -237,11 +310,18 @@ def run_update(mode="full", interactive=True, branch_override=None):
 
         if interactive and xbmcgui is not None:
             if mode == "full":
+                trakt_hint = ""
+                if cfg["preserve_trakt"] and not result.get("trakt_sync_valid"):
+                    trakt_hint = (
+                        "[COLOR fffbc02d]Hinweis: Kein gültiges Trakt-Login auf dem Gerät gefunden – "
+                        "falls Trakt nicht trackt, bitte einmalig unter Add-ons → TMDbHelper Sync - Trakt neu anmelden.[/COLOR]\n\n"
+                    )
                 msg = (
                     f"[B]Branch:[/B] {branch} ([COLOR ff00bfa5]{short_sha}[/COLOR])\n"
                     f"[B]Commit:[/B] {commit_msg}\n"
                     f"[B]Dateien aktualisiert:[/B] {result['files_extracted']}\n"
                     f"[B]Erhaltene Daten:[/B] {restored_str}\n\n"
+                    f"{trakt_hint}"
                     "Skin & Keymaps wurden bereits neu geladen. Möchtest du Kodi jetzt sauber beenden/neu starten, "
                     "damit auch alle Hintergrund-Services neu geladen werden?"
                 )
