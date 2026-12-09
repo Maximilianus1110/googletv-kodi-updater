@@ -4,6 +4,7 @@
 import json
 import os
 import tempfile
+import time
 
 try:
     import xbmc
@@ -128,23 +129,130 @@ def _read_runtime_trakt_token():
 
 def _sync_runtime_trakt_session(trakt_sync_token=""):
     """Clear stale Trakt auth cooldowns and sync the restored token into Kodi's live addon cache."""
+    is_valid_token = bool(trakt_sync_token and backup_manager.is_valid_trakt_token_json(trakt_sync_token))
+
     if xbmcgui is not None:
         try:
             home_win = xbmcgui.Window(10000)
             for prop in TRAKT_SESSION_PROPERTIES:
                 home_win.clearProperty(prop)
-            if trakt_sync_token and backup_manager.is_valid_trakt_token_json(trakt_sync_token):
+            if is_valid_token:
                 home_win.setProperty("TMDbHelper.TraktUserToken", trakt_sync_token)
+                try:
+                    token_data = json.loads(trakt_sync_token)
+                    created_at = int(float(token_data.get("created_at") or 0))
+                    expires_in = int(float(token_data.get("expires_in") or 0))
+                    expires_ts = created_at + expires_in
+                    if token_data.get("access_token") and expires_ts > int(time.time()):
+                        home_win.setProperty("TMDbHelper.TraktIsAuth", str(expires_ts))
+                except (ValueError, TypeError):
+                    pass
         except Exception as exc:
             log(f"Trakt Window-Cache Reset fehlgeschlagen: {exc}")
 
-    if trakt_sync_token and backup_manager.is_valid_trakt_token_json(trakt_sync_token) and xbmcaddon is not None:
+    if is_valid_token and xbmcaddon is not None:
         try:
             sync_addon = xbmcaddon.Addon("script.module.tmdbhelper.sync.trakt")
             sync_addon.setSetting("token", trakt_sync_token)
             sync_addon.setSetting("credentials_migrated", "true")
         except Exception as exc:
             log(f"Trakt Live-Addon-Sync fehlgeschlagen: {exc}")
+
+        try:
+            tmdb_addon = xbmcaddon.Addon("plugin.video.themoviedb.helper")
+            for key in backup_manager.TRAKT_SYNC_PROVIDER_IDS:
+                tmdb_addon.setSetting(key, "trakt")
+        except Exception as exc:
+            log(f"TMDbHelper Sync-Provider Live-Sync fehlgeschlagen: {exc}")
+
+
+def _execute_jsonrpc(method, params=None, log_error=True):
+    """Execute a Kodi JSON-RPC call, parse the JSON reply, and log any 'error' payload."""
+    if xbmc is None:
+        return None
+    payload = {
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": params or {},
+        "id": 1,
+    }
+    try:
+        raw = xbmc.executeJSONRPC(json.dumps(payload))
+    except Exception as exc:
+        if log_error:
+            log(f"JSON-RPC {method}({params}) fehlgeschlagen: {exc}", level=getattr(xbmc, "LOGWARNING", None))
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        if log_error:
+            log(
+                f"JSON-RPC {method}({params}) lieferte leere Antwort: {raw!r}",
+                level=getattr(xbmc, "LOGWARNING", None),
+            )
+        return None
+    try:
+        resp = json.loads(raw)
+    except (ValueError, TypeError):
+        if log_error:
+            log(f"JSON-RPC {method} lieferte ungültiges JSON: {raw!r}", level=getattr(xbmc, "LOGWARNING", None))
+        return None
+    if not isinstance(resp, dict):
+        if log_error:
+            log(
+                f"JSON-RPC {method} lieferte unerwarteten Antworttyp: {type(resp).__name__}",
+                level=getattr(xbmc, "LOGWARNING", None),
+            )
+        return None
+    if resp.get("error"):
+        if log_error:
+            log(
+                f"JSON-RPC {method}({params}) Fehler: {resp['error']}",
+                level=getattr(xbmc, "LOGWARNING", None),
+            )
+    return resp
+
+
+def _wait_for_critical_addons(addon_ids=CRITICAL_SYNC_ADDONS, max_attempts=20, interval_ms=250):
+    """Poll Addons.GetAddonDetails after UpdateLocalAddons() until critical addons are registered."""
+    if xbmc is None:
+        return False
+    pending = list(addon_ids)
+    for attempt in range(max_attempts):
+        still_pending = []
+        for addon_id in pending:
+            resp = _execute_jsonrpc(
+                "Addons.GetAddonDetails",
+                {"addonid": addon_id, "properties": ["enabled"]},
+                log_error=False,
+            )
+            if not isinstance(resp, dict) or resp.get("error") or "result" not in resp:
+                still_pending.append(addon_id)
+        if not still_pending:
+            return True
+        pending = still_pending
+        if attempt < max_attempts - 1:
+            try:
+                xbmc.sleep(interval_ms)
+            except Exception:
+                break
+    for addon_id in pending:
+        log(
+            f"Add-on '{addon_id}' nach UpdateLocalAddons() noch nicht via GetAddonDetails verfügbar.",
+            level=getattr(xbmc, "LOGWARNING", None),
+        )
+    return False
+
+
+def _enable_addons(addon_ids):
+    """Enable addons via Addons.SetAddonEnabled with error logging and a single retry on failure."""
+    for addon_id in addon_ids:
+        params = {"addonid": addon_id, "enabled": True}
+        resp = _execute_jsonrpc("Addons.SetAddonEnabled", params)
+        if not isinstance(resp, dict) or resp.get("error") or "result" not in resp:
+            try:
+                xbmc.sleep(250)
+            except Exception:
+                pass
+            _execute_jsonrpc("Addons.SetAddonEnabled", params)
 
 
 def apply_kodi_runtime_post_install(addons_updated=None, mode="full", trakt_sync_token=""):
@@ -154,36 +262,19 @@ def apply_kodi_runtime_post_install(addons_updated=None, mode="full", trakt_sync
 
     if mode == "full":
         for setting_id, (_, rpc_val) in installer.KODI_21_GUISETTINGS.items():
-            payload = {
-                "jsonrpc": "2.0",
-                "method": "Settings.SetSettingValue",
-                "params": {"setting": setting_id, "value": rpc_val},
-                "id": 1,
-            }
-            try:
-                xbmc.executeJSONRPC(json.dumps(payload))
-            except Exception as exc:
-                log(f"JSON-RPC Settings.SetSettingValue({setting_id}) fehlgeschlagen: {exc}")
+            _execute_jsonrpc(
+                "Settings.SetSettingValue",
+                {"setting": setting_id, "value": rpc_val},
+            )
 
         xbmc.executebuiltin("UpdateLocalAddons()")
-        try:
-            xbmc.sleep(1500)
-        except Exception:
-            pass
+        _wait_for_critical_addons(CRITICAL_SYNC_ADDONS)
 
         to_enable = list(dict.fromkeys(list(addons_updated or []) + list(CRITICAL_SYNC_ADDONS)))
-        for addon_id in to_enable:
-            payload = {
-                "jsonrpc": "2.0",
-                "method": "Addons.SetAddonEnabled",
-                "params": {"addonid": addon_id, "enabled": True},
-                "id": 1,
-            }
-            try:
-                xbmc.executeJSONRPC(json.dumps(payload))
-            except Exception as exc:
-                log(f"JSON-RPC Addons.SetAddonEnabled({addon_id}) fehlgeschlagen: {exc}")
-
+        _enable_addons(to_enable)
+        _sync_runtime_trakt_session(trakt_sync_token=trakt_sync_token)
+    elif mode == "rollback":
+        _enable_addons(list(CRITICAL_SYNC_ADDONS))
         _sync_runtime_trakt_session(trakt_sync_token=trakt_sync_token)
 
     xbmc.executebuiltin("Action(reloadkeymaps)")
@@ -290,6 +381,8 @@ def run_update(mode="full", interactive=True, branch_override=None):
         )
 
         state.record_installation(paths["profile_dir"], owner, repo, details, mode=mode)
+        backup_manager.ensure_updater_active_branch(paths["kodi_home"], branch, create_if_missing=True)
+        addon.setSetting("active_branch", branch)
 
         if progress is not None:
             progress.update(98, "Aktiviere Add-ons, lade Tastenbelegung & Skin neu...")
@@ -299,6 +392,10 @@ def run_update(mode="full", interactive=True, branch_override=None):
             mode=mode,
             trakt_sync_token=result.get("trakt_sync_token", "") if cfg["preserve_trakt"] else "",
         )
+        try:
+            get_addon().setSetting("active_branch", branch)
+        except Exception:
+            addon.setSetting("active_branch", branch)
 
         if progress is not None:
             progress.update(100, "Update erfolgreich abgeschlossen!")
@@ -386,7 +483,14 @@ def select_branch_dialog():
     try:
         branches = github_api.fetch_branches(cfg["owner"], cfg["repo"], token=cfg["token"])
     except Exception as exc:
-        log(f"Konnte Branch-Liste nicht abrufen: {exc}")
+        log(
+            f"Konnte Branch-Liste nicht abrufen: {exc}",
+            level=xbmc.LOGWARNING if xbmc else None,
+        )
+        notify(
+            f"Branch-Liste konnte nicht geladen werden ({exc}) – manuelle Eingabe möglich.",
+            icon=getattr(xbmcgui, "NOTIFICATION_WARNING", None),
+        )
 
     items = []
     branch_names = []
@@ -438,6 +542,7 @@ def select_branch_dialog():
         return None
 
     addon.setSetting("active_branch", selected_branch)
+    backup_manager.ensure_updater_active_branch(paths["kodi_home"], selected_branch, create_if_missing=True)
 
     prompt_msg = (
         f"[B]Ausgewählter Branch:[/B] [COLOR ff00bfa5]{selected_branch}[/COLOR]\n"
@@ -515,10 +620,10 @@ def show_backup_manager_dialog():
     addon = get_addon()
     cfg = get_config(addon)
     paths = get_kodi_paths(addon)
-    cur_state = state.load_state(paths["profile_dir"])
     dlg = xbmcgui.Dialog()
 
     while True:
+        cur_state = state.load_state(paths["profile_dir"])
         backups = backup_manager.list_backups(paths["backup_root"])
         options = [
             "➕ Neues lokales Backup jetzt erstellen",
@@ -567,7 +672,11 @@ def show_backup_manager_dialog():
             ):
                 try:
                     res = backup_manager.restore_backup(paths["kodi_home"], chosen["path"])
-                    apply_kodi_runtime_post_install(mode="quick")
+                    restored_creds = backup_manager.extract_credentials(paths["kodi_home"])
+                    apply_kodi_runtime_post_install(
+                        mode="rollback",
+                        trakt_sync_token=restored_creds.get("trakt_sync_token", ""),
+                    )
                     notify(
                         f"Backup wiederhergestellt ({res['restored_count']} Dateien).",
                         heading="Rollback erfolgreich",

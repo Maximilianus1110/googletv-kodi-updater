@@ -3,8 +3,8 @@
 
 import glob
 import os
-import re
 import shutil
+import xml.etree.ElementTree as ET
 import zipfile
 
 from resources.lib import backup_manager
@@ -114,15 +114,36 @@ def apply_kodi21_guisettings_xml(guisettings_path):
     try:
         with open(guisettings_path, "r", encoding="utf-8") as f:
             txt = f.read()
+        if not backup_manager._is_well_formed_xml(txt):
+            return False
+        has_bom = txt.startswith("\ufeff")
+        body = txt[1:] if has_bom else txt
+        root = ET.fromstring(body)
+        parent_map = {child: parent for parent in root.iter() for child in parent}
+
         for key, (str_val, _) in KODI_21_GUISETTINGS.items():
-            pat = rf'<setting\s+id="{re.escape(key)}"(?:[^>]*/\s*>|[^>]*>[^<]*</setting>)'
-            repl = f'<setting id="{key}">{str_val}</setting>'
-            if re.search(pat, txt, flags=re.DOTALL):
-                txt = re.sub(pat, lambda _: repl, txt, flags=re.DOTALL)
-            elif "</settings>" in txt:
-                txt = txt.replace("</settings>", f"    {repl}\n</settings>")
+            matches = [el for el in root.iter("setting") if el.attrib.get("id") == key]
+            if matches:
+                first = matches[0]
+                for child in list(first):
+                    first.remove(child)
+                first.attrib.pop("default", None)
+                first.text = str_val
+                for extra in matches[1:]:
+                    parent = parent_map.get(extra)
+                    if parent is not None:
+                        parent.remove(extra)
+            else:
+                el = ET.SubElement(root, "setting", {"id": key})
+                el.text = str_val
+
+        if hasattr(ET, "indent"):
+            ET.indent(root, space="    ")
+        out_txt = ("\ufeff" if has_bom else "") + ET.tostring(root, encoding="unicode") + "\n"
+        if not backup_manager._is_well_formed_xml(out_txt):
+            return False
         with open(guisettings_path, "w", encoding="utf-8") as f:
-            f.write(txt)
+            f.write(out_txt)
         return True
     except Exception:
         return False

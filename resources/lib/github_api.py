@@ -170,7 +170,7 @@ def _fetch_branch_details_via_atom(owner, repo, branch, timeout=15):
 
 
 def fetch_branches(owner, repo, token="", timeout=15):
-    """Return all branches for owner/repo sorted with main/master first."""
+    """Return all branches for owner/repo sorted with dev, main, master first."""
     owner = owner.strip()
     repo = repo.strip()
     url = f"https://api.github.com/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}/branches?per_page=100"
@@ -192,10 +192,13 @@ def fetch_branches(owner, repo, token="", timeout=15):
                     "protected": bool(item.get("protected", False)),
                 })
         return _sort_branches(branches)
-    except GitHubAPIError:
+    except GitHubAPIError as api_err:
         if not (token and token.strip()):
             return _fetch_branches_via_git_refs(owner, repo, timeout=timeout)
-        raise
+        try:
+            return _fetch_branches_via_git_refs(owner, repo, timeout=timeout)
+        except GitHubAPIError:
+            raise api_err
 
 
 def fetch_branch_details(owner, repo, branch, token="", timeout=15):
@@ -227,10 +230,13 @@ def fetch_branch_details(owner, repo, branch, token="", timeout=15):
             "date": _format_iso_date(raw_date),
             "raw_date": raw_date,
         }
-    except GitHubAPIError:
+    except GitHubAPIError as api_err:
         if not (token and token.strip()):
             return _fetch_branch_details_via_atom(owner, repo, branch, timeout=timeout)
-        raise
+        try:
+            return _fetch_branch_details_via_atom(owner, repo, branch, timeout=timeout)
+        except Exception:
+            raise api_err
 
 
 def download_branch_zip(owner, repo, branch, dest_path, token="", progress_cb=None, timeout=60):
@@ -243,20 +249,23 @@ def download_branch_zip(owner, repo, branch, dest_path, token="", progress_cb=No
     branch = branch.strip()
     encoded_branch = urllib.parse.quote(branch, safe="/")
 
-    urls = []
-    if not (token and token.strip()):
-        urls.append(
-            f"https://codeload.github.com/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}/zip/refs/heads/{encoded_branch}"
-        )
-    urls.append(
+    codeload_url = (
+        f"https://codeload.github.com/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}/zip/refs/heads/{encoded_branch}"
+    )
+    api_url = (
         f"https://api.github.com/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}/zipball/{encoded_branch}"
     )
+    if token and token.strip():
+        attempts = [(api_url, token), (codeload_url, "")]
+    else:
+        attempts = [(codeload_url, ""), (api_url, "")]
 
     os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
+    primary_error = None
     last_error = None
 
-    for url in urls:
-        req = urllib.request.Request(url, headers=_build_headers(token=token, accept="*/*"))
+    for idx, (url, req_token) in enumerate(attempts):
+        req = urllib.request.Request(url, headers=_build_headers(token=req_token, accept="*/*"))
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 total_header = resp.headers.get("Content-Length")
@@ -287,6 +296,8 @@ def download_branch_zip(owner, repo, branch, dest_path, token="", progress_cb=No
                     pass
             raise
         except Exception as exc:
+            if idx == 0:
+                primary_error = exc
             last_error = exc
             if os.path.exists(dest_path):
                 try:
@@ -294,4 +305,5 @@ def download_branch_zip(owner, repo, branch, dest_path, token="", progress_cb=No
                 except OSError:
                     pass
 
-    raise GitHubAPIError(f"Branch-Archiv konnte nicht heruntergeladen werden: {last_error}")
+    err_to_report = primary_error if (token and token.strip() and primary_error is not None) else last_error
+    raise GitHubAPIError(f"Branch-Archiv konnte nicht heruntergeladen werden: {err_to_report}")

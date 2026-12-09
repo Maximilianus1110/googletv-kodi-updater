@@ -97,13 +97,22 @@ def extract_trakt_token_from_xml(xml_text):
     """Extract the value inside <setting id="trakt_token">...</setting> (ignoring self-closing tags)."""
     if not xml_text:
         return ""
-    match = re.search(r'<setting\s+id="trakt_token"[^/>]*>([^<]+)</setting>', xml_text, flags=re.DOTALL)
-    if not match:
+    try:
+        root = ET.fromstring(xml_text)
+        for setting in root.iter("setting"):
+            if setting.get("id") == "trakt_token":
+                val = (setting.text or "").strip()
+                if val and "<" not in val and ">" not in val:
+                    return val
         return ""
-    val = match.group(1).strip()
-    if not val or "<" in val or ">" in val:
-        return ""
-    return val
+    except ET.ParseError:
+        match = re.search(r'<setting\s+id="trakt_token"[^/>]*>([^<]+)</setting>', xml_text, flags=re.DOTALL)
+        if not match:
+            return ""
+        val = match.group(1).strip()
+        if not val or "<" in val or ">" in val:
+            return ""
+        return val
 
 
 def extract_trakt_sync_token_from_xml(xml_text):
@@ -161,19 +170,80 @@ def build_trakt_sync_settings_xml(token_str, existing_xml=None):
     return "\n".join(lines)
 
 
+def _upsert_xml_settings(xml_text, updates):
+    """Update or insert <setting id="..."> elements inside a well-formed Kodi XML document."""
+    has_bom = xml_text.startswith("\ufeff")
+    body = xml_text[1:] if has_bom else xml_text
+    root = ET.fromstring(body)
+    parent_map = {child: parent for parent in root.iter() for child in parent}
+
+    for key, val in updates:
+        matches = [el for el in root.iter("setting") if el.attrib.get("id") == key]
+        if matches:
+            first = matches[0]
+            for child in list(first):
+                first.remove(child)
+            first.attrib.pop("default", None)
+            first.text = val
+            for extra in matches[1:]:
+                parent = parent_map.get(extra)
+                if parent is not None:
+                    parent.remove(extra)
+        else:
+            el = ET.SubElement(root, "setting", {"id": key})
+            el.text = val
+
+    if hasattr(ET, "indent"):
+        ET.indent(root, space="    ")
+    out_txt = ("\ufeff" if has_bom else "") + ET.tostring(root, encoding="unicode") + "\n"
+    return out_txt
+
+
 def ensure_tmdb_trakt_sync_providers(xml_text):
     """Ensure sync_provider_* settings point to 'trakt' in plugin.video.themoviedb.helper/settings.xml."""
     if not xml_text or not _is_well_formed_xml(xml_text):
         return xml_text
-    updated = xml_text
-    for key in TRAKT_SYNC_PROVIDER_IDS:
-        pat = rf'<setting\s+id="{re.escape(key)}"(?:[^>]*/\s*>|[^>]*>[^<]*</setting>)'
-        repl = f'<setting id="{key}">trakt</setting>'
-        if re.search(pat, updated, flags=re.DOTALL):
-            updated = re.sub(pat, lambda _: repl, updated, count=1, flags=re.DOTALL)
-        elif "</settings>" in updated:
-            updated = updated.replace("</settings>", f"    {repl}\n</settings>")
-    return updated if _is_well_formed_xml(updated) else xml_text
+    try:
+        updated = _upsert_xml_settings(xml_text, [(key, "trakt") for key in TRAKT_SYNC_PROVIDER_IDS])
+        return updated if _is_well_formed_xml(updated) else xml_text
+    except Exception:
+        return xml_text
+
+
+def ensure_updater_active_branch(kodi_home, branch, create_if_missing=False):
+    """Ensure active_branch in script.googletv.updater/settings.xml on disk matches branch."""
+    branch = (branch or "").strip()
+    if not branch:
+        return False
+    settings_path = os.path.join(
+        kodi_home, "userdata", "addon_data", "script.googletv.updater", "settings.xml"
+    )
+    if not os.path.exists(settings_path):
+        if not create_if_missing:
+            return False
+        root = ET.Element("settings", {"version": "2"})
+        el = ET.SubElement(root, "setting", {"id": "active_branch"})
+        el.text = branch
+        if hasattr(ET, "indent"):
+            ET.indent(root, space="    ")
+        out_txt = ET.tostring(root, encoding="unicode") + "\n"
+        if not _is_well_formed_xml(out_txt):
+            return False
+        _write_file_text(settings_path, out_txt)
+        return True
+
+    xml_text = _read_file_text(settings_path)
+    if not xml_text or not _is_well_formed_xml(xml_text):
+        return False
+    try:
+        updated = _upsert_xml_settings(xml_text, [("active_branch", branch)])
+    except Exception:
+        return False
+    if not _is_well_formed_xml(updated):
+        return False
+    if updated != xml_text:
+        _write_file_text(settings_path, updated)
+    return True
 
 
 def inject_trakt_token_into_xml(xml_text, token):
@@ -183,13 +253,13 @@ def inject_trakt_token_into_xml(xml_text, token):
     token = token.strip()
     if not token or "<" in token or ">" in token:
         return xml_text
-    replacement = f'<setting id="trakt_token">{token}</setting>'
-    pattern = r'<setting\s+id="trakt_token"(?:[^>]*/\s*>|[^>]*>[^<]*</setting>)'
-    if re.search(pattern, xml_text, flags=re.DOTALL):
-        return re.sub(pattern, lambda _: replacement, xml_text, count=1, flags=re.DOTALL)
-    if "</settings>" in xml_text:
-        return xml_text.replace("</settings>", f"    {replacement}\n</settings>")
-    return xml_text
+    if not _is_well_formed_xml(xml_text):
+        return xml_text
+    try:
+        updated = _upsert_xml_settings(xml_text, [("trakt_token", token)])
+        return updated if _is_well_formed_xml(updated) else xml_text
+    except Exception:
+        return xml_text
 
 
 def extract_credentials(kodi_home, runtime_trakt_token=None):
@@ -247,25 +317,27 @@ def restore_credentials(
     addon_data = os.path.join(kodi_home, "userdata", "addon_data")
 
     if preserve_trakt:
-        token = creds.get("trakt_token")
+        token = (creds.get("trakt_token") or "").strip()
         tmdb_settings_path = os.path.join(addon_data, "plugin.video.themoviedb.helper", "settings.xml")
         if os.path.isfile(tmdb_settings_path):
             current_xml = _read_file_text(tmdb_settings_path)
-            if current_xml:
+            if current_xml and _is_well_formed_xml(current_xml):
                 updated_xml = current_xml
                 if token:
                     updated_xml = inject_trakt_token_into_xml(updated_xml, token)
-                    restored.append("Trakt-Token (TMDb Helper)")
                 if creds.get("trakt_sync_token_valid") or token:
                     updated_xml = ensure_tmdb_trakt_sync_providers(updated_xml)
-                if updated_xml != current_xml:
+                if updated_xml != current_xml and _is_well_formed_xml(updated_xml):
                     _write_file_text(tmdb_settings_path, updated_xml)
+                if token and extract_trakt_token_from_xml(updated_xml) == token:
+                    restored.append("Trakt-Token (TMDb Helper)")
 
         trakt_sync_xml = creds.get("trakt_sync_settings")
         if trakt_sync_xml and _is_well_formed_xml(trakt_sync_xml):
             trakt_sync_path = os.path.join(addon_data, "script.module.tmdbhelper.sync.trakt", "settings.xml")
             _write_file_text(trakt_sync_path, trakt_sync_xml)
-            restored.append("Trakt-Sync OAuth")
+            if creds.get("trakt_sync_token_valid"):
+                restored.append("Trakt-Sync OAuth")
 
     if preserve_youtube:
         yt_dir = os.path.join(addon_data, "plugin.video.youtube")

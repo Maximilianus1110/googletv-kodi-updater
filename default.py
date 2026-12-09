@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """Main entry point for script.googletv.updater."""
 
+import re
 import sys
-from urllib.parse import parse_qsl
+from urllib.parse import unquote
 
 from resources.lib import ui
 
@@ -12,10 +13,17 @@ def _parse_args(argv):
     for raw in argv[1:]:
         clean = raw.lstrip("?")
         if "=" in clean:
-            for k, v in parse_qsl(clean.replace(",", "&")):
-                params[k.strip().lower()] = v.strip()
+            parts = clean.split(",") if "," in clean else re.split(r"&(?=[A-Za-z0-9_.-]+=)", clean)
+            for part in parts:
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    key = unquote(k).strip().lower()
+                    if key:
+                        params[key] = unquote(v).strip()
+                elif part.strip() and "action" not in params:
+                    params["action"] = unquote(part).strip().lower()
         elif clean.strip():
-            params["action"] = clean.strip().lower()
+            params["action"] = unquote(clean).strip().lower()
     return params
 
 
